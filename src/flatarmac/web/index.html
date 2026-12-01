@@ -423,6 +423,8 @@
       const rows = [
         ["Laps", `${p.laps} × ${km(p.lap_m)} km`],
         ["To the block", `${km(p.warmup_m)} km`],
+        ...(p.longer_warmup_min > 0 || p.longer_cooldown_min > 0
+          ? [["Longer warm-up / cool-down", `+${fmt(p.longer_warmup_min)} / +${fmt(p.longer_cooldown_min)} min`]] : []),
         ...(p.on_the_way_m > 0 ? [["Main pace on the way", `${km(p.on_the_way_m)} km`]] : []),
         ["Climb, main block", `${p.climb_m} m`],
         ["Total", `${km(p.total_m)} km`],

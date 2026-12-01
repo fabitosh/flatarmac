@@ -2,9 +2,11 @@
 
 The main block is laps of one "block": an out-and-back on part of a stroke, a loop (closed stroke
 or a cycle in the network), or a running track. Warm-up and cool-down are routed with relaxed
-weights. If the block is further away than the warm-up (cool-down) covers, the extra distance is
-run as part of the main block, scored with main-block weights, and fewer laps remain on the block.
-If it is closer, the rest of the warm-up (cool-down) is run on the block with relaxed weights.
+weights. If the block is a little further away than the warm-up (cool-down) covers, the warm-up
+(cool-down) runs longer, up to MAX_EXTENSION, still easy, with weights between relaxed and
+main-block. Anything beyond that is run as part of the main block, scored with main-block weights,
+and fewer laps remain on the block. If the block is closer, the rest of the warm-up (cool-down) is
+run on the block with relaxed weights.
 """
 
 import itertools
@@ -20,12 +22,21 @@ from scipy.sparse.csgraph import dijkstra
 
 from flatarmac import corridors
 from flatarmac.config import LV95, WGS84, Region
-from flatarmac.costs import MAIN, TRANSIT, CostModel, SurfaceMode, TimeOfDay, edge_penalty_s
+from flatarmac.costs import (
+    EXTENDED,
+    MAIN,
+    TRANSIT,
+    CostModel,
+    SurfaceMode,
+    TimeOfDay,
+    edge_penalty_s,
+)
 from flatarmac.pace import Runner, Zone, flat_equivalent_m
 
 MIN_STRETCH_M = 150.0
 MIN_LOOP_M = 400.0
 MAX_LOOP_M = 6000.0
+MAX_EXTENSION = 0.4  # warm-up / cool-down may run this share longer to reach a block
 MAX_ON_THE_WAY = 0.5  # at most this share of the main block is run on the way to / from the block
 REACH_FACTOR = 1.6  # search radius relative to the warm-up / cool-down distance
 MIN_SEPARATION_M = 400.0
@@ -91,18 +102,23 @@ def make_request(
 
 @dataclass
 class Transit:
-    """Best relaxed-cost paths from one node to every reachable node.
+    """Best relaxed-cost paths between one node and every reachable node, run out from `source`
+    (warm-up) or in to it (cool-down, `inbound`).
 
     Warm-up / cool-down budgets are flat-equivalent metres (minutes at easy pace), compared with
-    `flat_m`, the grade-adjusted distance along the path. `legs[budget]` is the penalty of the path
-    to each node when the first `budget` flat-equivalent metres are warm-up / cool-down (relaxed
-    weights) and anything beyond is main block (strict weights).
+    `flat_m`, the grade-adjusted distance along the path in the running direction: a climb out is
+    a descent back. `leg` is the penalty of the path to each node when the `budget_m`
+    flat-equivalent metres next to `source` are warm-up / cool-down (relaxed weights), the next
+    MAX_EXTENSION of it extends the warm-up / cool-down (extended weights) and anything beyond is
+    main block (strict weights).
     """
 
     source: int
+    inbound: bool
+    budget_m: float
     dist_m: np.ndarray
     flat_m: np.ndarray
-    legs: dict[float, np.ndarray]
+    leg: np.ndarray
     predecessors: np.ndarray
 
     def path_nodes(self, target: int) -> list[int]:
@@ -112,19 +128,28 @@ class Transit:
         return nodes[::-1]  # source -> target
 
     def excess_m(self, node, budget_m: float):
-        """Metres of the path beyond the budget (flat-equivalent excess scaled back to ground)."""
+        """Metres of the path beyond the budget, even extended: run as main block
+        (flat-equivalent excess scaled back to ground)."""
         flat = self.flat_m[node]
         ratio = np.divide(
             self.dist_m[node], flat, out=np.ones_like(flat), where=np.isfinite(flat) & (flat > 0)
         )
-        return np.maximum(flat - budget_m, 0.0) * ratio
+        return np.maximum(flat - _extended_budget_m(budget_m), 0.0) * ratio
+
+    def extension_m(self, node, budget_m: float):
+        """Flat-equivalent metres the warm-up / cool-down runs longer than asked."""
+        return np.clip(self.flat_m[node] - budget_m, 0.0, MAX_EXTENSION * max(budget_m, 0.0))
 
     def unused_m(self, node, budget_m: float):
         """Budget left over on arrival, run on the block instead (flat, so no conversion)."""
         return np.maximum(budget_m - self.flat_m[node], 0.0)
 
-    def leg_s(self, node, budget_m: float):
-        return self.legs[budget_m][node]
+    def leg_s(self, node):
+        return self.leg[node]
+
+
+def _extended_budget_m(budget_m: float) -> float:
+    return budget_m + MAX_EXTENSION * max(budget_m, 0.0)
 
 
 @dataclass
@@ -160,6 +185,8 @@ class Suggestion:
     cooldown_m: float  # distance from the block to the end
     approach_m: float  # part of the way to the block run as main block
     return_m: float  # part of the way back run as main block
+    warmup_extension_m: float  # flat-equivalent metres the warm-up runs longer than asked
+    cooldown_extension_m: float
     easy_on_block_m: float  # warm-up / cool-down the way there and back doesn't cover
     access_node: int
     main_line: shapely.LineString  # one lap (out-and-back: the stretch one way)
@@ -245,30 +272,37 @@ class Planner:
             dist[node] = dist[pred[node]] + length[pair_edge[(pred[node], node)]]
         return pred, dist, order
 
-    def _transit(self, graph, pair_edge, source, limit_s, relaxed, strict, budgets) -> Transit:
-        """Tree from `source`; per budget, penalty with relaxed weights for the first `budget`
-        flat-equivalent metres and strict weights beyond (edges straddling the budget are split
-        pro rata)."""
-        pred, dist, order = self._tree(graph, pair_edge, source, limit_s)
+    def _transit(
+        self, pair_edge, source, tree, penalties, budget_m: float, inbound: bool
+    ) -> Transit:
+        """Paths of a Dijkstra `tree` from `source`, run out from it or (`inbound`) in to it.
+        `penalties` are per-edge (relaxed, extended, strict): relaxed for the `budget_m`
+        flat-equivalent metres next to `source`, extended for the MAX_EXTENSION beyond and strict
+        for the rest (edges straddling a boundary are split pro rata)."""
+        relaxed, extended, strict = penalties
+        reach_m = _extended_budget_m(budget_m)
+        pred, dist, order = tree
         flat = np.full(len(dist), np.inf)
         flat[source] = 0.0
-        step = np.zeros(len(dist))  # flat-equivalent length of the tree edge into each node
+        leg = np.full(len(dist), np.inf)
+        leg[source] = 0.0
         for node in order[1:]:
             parent = pred[node]
             edge = pair_edge[(parent, node)]
-            step[node] = (self.flat_fwd if self.edge_u[edge] == parent else self.flat_bwd)[edge]
-            flat[node] = flat[parent] + step[node]
-        legs = {}
-        for budget in set(budgets):
-            leg = np.full(len(dist), np.inf)
-            leg[source] = 0.0
-            for node in order[1:]:
-                parent = pred[node]
-                edge = pair_edge[(parent, node)]
-                beyond = np.clip((flat[node] - budget) / max(step[node], 1e-9), 0.0, 1.0)
-                leg[node] = leg[parent] + (1 - beyond) * relaxed[edge] + beyond * strict[edge]
-            legs[budget] = leg
-        return Transit(source, dist, flat, legs, pred)
+            # Edge climbs are stored u -> v. Out runs parent -> node, in runs node -> parent.
+            along_uv = (self.edge_u[edge] == parent) != inbound
+            step = (self.flat_fwd if along_uv else self.flat_bwd)[edge]
+            flat[node] = flat[parent] + step
+            # Shares of the edge beyond the budget and beyond the extended budget.
+            past_budget = np.clip((flat[node] - budget_m) / max(step, 1e-9), 0.0, 1.0)
+            past_reach = np.clip((flat[node] - reach_m) / max(step, 1e-9), 0.0, 1.0)
+            leg[node] = (
+                leg[parent]
+                + (1 - past_budget) * relaxed[edge]
+                + (past_budget - past_reach) * extended[edge]
+                + past_reach * strict[edge]
+            )
+        return Transit(source, inbound, budget_m, dist, flat, leg, pred)
 
     def snap(self, lat_lon: tuple[float, float]) -> int:
         x, y = self.to_lv95.transform(lat_lon[1], lat_lon[0])
@@ -448,8 +482,8 @@ class Planner:
         laps_m = np.where(feasible, req.main_m - on_the_way, 0.0)
         # Warm-up / cool-down the way to the block doesn't cover is run on the block.
         easy_per_m = block.easy_s / block.lap_m
-        wu_s = wu.leg_s(nodes, req.warmup_m) + easy_per_m * wu.unused_m(nodes, wu_budget)
-        cd_s = cd.leg_s(nodes, req.cooldown_m) + easy_per_m * cd.unused_m(nodes, cd_budget)
+        wu_s = wu.leg_s(nodes) + easy_per_m * wu.unused_m(nodes, wu_budget)
+        cd_s = cd.leg_s(nodes) + easy_per_m * cd.unused_m(nodes, cd_budget)
         # Track connectors (<= 100 m) are ignored in the penalty split.
         per_lap_s = block.lap_s + self.model.lap_s
         score = np.where(feasible, per_lap_s * laps_m / block.lap_m + wu_s + cd_s, np.inf)
@@ -469,6 +503,8 @@ class Planner:
             cooldown_m=float(cd.dist_m[node] + block.access_m),
             approach_m=float(wu.excess_m(node, wu_budget)),
             return_m=float(cd.excess_m(node, cd_budget)),
+            warmup_extension_m=float(wu.extension_m(node, wu_budget)),
+            cooldown_extension_m=float(cd.extension_m(node, cd_budget)),
             easy_on_block_m=float(wu.unused_m(node, wu_budget) + cd.unused_m(node, cd_budget)),
             access_node=node,
             main_line=block.geometry,  # filled for picked blocks
@@ -529,22 +565,23 @@ class Planner:
 
     def plan(self, req: Request) -> list[Suggestion]:
         relaxed = self._penalties(req, TRANSIT)
-        strict = self._penalties(req, MAIN)
+        penalties = (relaxed, self._penalties(req, EXTENDED), self._penalties(req, MAIN))
         graph, pair_edge = self._graph(relaxed, req.easy_pace_s_per_km)
         self.edge_by_pair = pair_edge
         reach_m = REACH_FACTOR * max(req.warmup_m, req.cooldown_m) + req.main_m * MAX_ON_THE_WAY
         limit_s = reach_m * req.easy_pace_s_per_km / 1000 * 1.5
 
-        def transit_from(node: int) -> Transit:
-            budgets = (req.warmup_m, req.cooldown_m)
-            return self._transit(graph, pair_edge, node, limit_s, relaxed, strict, budgets)
-
         start = self.snap(req.start)
-        wu = transit_from(start)
-        cd = wu if req.end is None else transit_from(self.snap(req.end))
+        end = start if req.end is None else self.snap(req.end)
+        # Undirected weights: a round trip goes back the way it came. Same paths, but the
+        # cool-down runs them the other way, so its grade-adjusted distance differs.
+        out_tree = self._tree(graph, pair_edge, start, limit_s)
+        in_tree = out_tree if end == start else self._tree(graph, pair_edge, end, limit_s)
+        wu = self._transit(pair_edge, start, out_tree, penalties, req.warmup_m, False)
+        cd = self._transit(pair_edge, end, in_tree, penalties, req.cooldown_m, True)
 
         all_nodes = np.arange(len(self.nodes))
-        transit_s = wu.leg_s(all_nodes, req.warmup_m) + cd.leg_s(all_nodes, req.cooldown_m)
+        transit_s = wu.leg_s(all_nodes) + cd.leg_s(all_nodes)
         blocks = (
             self._stroke_blocks(req, transit_s)
             + self._cycle_blocks(req, start, limit_s)

@@ -151,6 +151,11 @@ def write(
             "warmup_m": round(s.warmup_m),
             "cooldown_m": round(s.cooldown_m),
             "on_the_way_m": round(s.approach_m + s.return_m),
+            # Extra easy minutes to reach the block (flat-equivalent metres at easy pace).
+            "longer_warmup_min": round(s.warmup_extension_m * req.easy_pace_s_per_km / 60000, 1),
+            "longer_cooldown_min": round(
+                s.cooldown_extension_m * req.easy_pace_s_per_km / 60000, 1
+            ),
             "easy_on_block_m": round(easy_on_block_m),
             "total_m": round(s.warmup_m + s.cooldown_m + laps_m + easy_on_block_m),
             "score": round(route_score(s, req)),
