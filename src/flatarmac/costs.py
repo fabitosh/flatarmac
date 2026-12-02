@@ -4,7 +4,7 @@ Values are preferences, not physiology: they say how much detour a runner would 
 something. All of them are meant to be tuned.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from enum import StrEnum
 
 import numpy as np
@@ -234,9 +234,21 @@ class PhaseWeights:
     traffic: float = 1.0
     obstacles: float = 1.0
 
+    def blend(self, other: "PhaseWeights", share: float) -> "PhaseWeights":
+        """`share` of the way from these weights to `other`."""
+        return PhaseWeights(
+            **{
+                f.name: (1 - share) * getattr(self, f.name) + share * getattr(other, f.name)
+                for f in fields(self)
+            }
+        )
+
 
 MAIN = PhaseWeights()
 TRANSIT = PhaseWeights(gradient=0.03, stops=0.35, surface=0.5, traffic=0.5, obstacles=0.3)
+# Warm-up / cool-down run longer than asked to reach a block: still easy, so cheaper than running
+# that stretch as main block, but dearer than the warm-up / cool-down asked for.
+EXTENDED = TRANSIT.blend(MAIN, 0.5)
 
 
 def edge_penalty_s(

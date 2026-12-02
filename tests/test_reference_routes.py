@@ -32,11 +32,13 @@ CASES = {
         "min_one_way_m": 4000,
         "waypoints": [(47.39547, 8.50449), (47.40280, 8.48288)],
     },
-    # Bucheggplatz to Bellevue, down the east shore of the lake and back.
+    # Bucheggplatz to Bellevue, down the east shore of the lake and back. The ~120 m climb home
+    # takes a longer cool-down.
     "lake": {
         "start": (47.3979, 8.5300),
         "mode": "tarmac",
         "main_km": 16,
+        "cooldown_min": 15,
         "min_one_way_m": 5000,
         "waypoints": [(47.35234, 8.55627), (47.33893, 8.56781)],
     },
@@ -71,7 +73,14 @@ def test_long_out_and_back_is_suggested(planner, name):
     ranks, tops = {}, {}
     for time in ("quiet", "busy"):
         req = make_request(
-            case["start"], case["main_km"], "km", 15, 10, "18:13", mode=case["mode"], time=time
+            case["start"],
+            case["main_km"],
+            "km",
+            case.get("warmup_min", 15),
+            case.get("cooldown_min", 10),
+            "18:13",
+            mode=case["mode"],
+            time=time,
         )
         suggestions = planner.plan(req)
         ranks[time] = [rank for rank, s in enumerate(suggestions, start=1) if matches(s)]
